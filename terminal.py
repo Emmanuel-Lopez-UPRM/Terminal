@@ -18,6 +18,7 @@ import streamlit as st
 from backtester import demo_prices, load_prices, run_backtest, stats
 from futures_backtester import CONTRACTS, ma_signal, max_drawdown, rsi_signal
 from futures_backtester import run as run_futures
+from live_tab import render as render_live
 
 st.set_page_config(page_title="Mini Terminal", page_icon="📈", layout="wide")
 
@@ -95,30 +96,39 @@ if st.sidebar.button("Refresh prices"):
     st.cache_data.clear()
 st.sidebar.caption("Prices refresh every 60 seconds. Free data can be delayed.")
 
+watch_tab, live_tab, chart_tab, backtest_tab, futures_tab, news_tab = st.tabs(
+    ["Watchlist", "Live", "Chart", "Backtest", "Futures", "News"])
+
+# The Live tab uses Alpaca, so it keeps working even if Yahoo Finance is down
+with live_tab:
+    render_live(demo)
+
+# Every other tab uses Yahoo Finance
+problem = None
 if not tickers:
-    st.info("Add at least one ticker in the sidebar.")
+    problem = "Add at least one ticker in the sidebar."
+else:
+    try:
+        prices = get_prices(tickers, demo)
+        available = [t for t in tickers if t in prices.columns and prices[t].dropna().size > 1]
+        missing = [t for t in tickers if t not in available]
+        if not available:
+            problem = "No Yahoo Finance data for these tickers right now. The Live tab still works."
+    except Exception as e:
+        problem = (f"Couldn't load Yahoo Finance prices ({e}). The Live tab still works, "
+                   "or turn on Demo data.")
+if problem:
+    for tab in (watch_tab, chart_tab, backtest_tab, futures_tab, news_tab):
+        with tab:
+            st.warning(problem)
     st.stop()
-
-try:
-    prices = get_prices(tickers, demo)
-except Exception as e:
-    st.error(f"Couldn't load prices ({e}). Check your internet, run "
-             "`pip install yfinance`, or turn on Demo data.")
-    st.stop()
-available = [t for t in tickers if t in prices.columns and prices[t].dropna().size > 1]
-missing = [t for t in tickers if t not in available]
-if missing:
-    st.warning(f"No data for: {', '.join(missing)}. Check the symbols.")
-if not available:
-    st.stop()
-
-watch_tab, chart_tab, backtest_tab, futures_tab, news_tab = st.tabs(
-    ["Watchlist", "Chart", "Backtest", "Futures", "News"])
 
 
 # ---------- Watchlist ----------
 
 with watch_tab:
+    if missing:
+        st.warning(f"No data for: {', '.join(missing)}. Check the symbols.")
     cols = st.columns(min(len(available), 6))
     for col, t in zip(cols, available[:6]):
         s = prices[t].dropna()
@@ -195,6 +205,21 @@ with backtest_tab:
             st.caption("Past results don't predict future results.")
 
 
+# ---------- News ----------
+
+with news_tab:
+    t = st.selectbox("Ticker", available, key="news_ticker")
+    news = get_news(t, demo)
+    if not news:
+        st.info("No recent news found.")
+    for n in news:
+        when = n["time"].strftime("%b %d, %H:%M UTC") if n["time"] is not None and not pd.isna(n["time"]) else ""
+        meta = " · ".join(x for x in [n["publisher"], when] if x)
+        st.markdown(f"**[{n['title']}]({n['link']})**  \n{meta}" if n["link"] else f"**{n['title']}**  \n{meta}")
+        st.divider()
+
+
+# Futures goes last in the code (it can stop the script if its data fails)
 # ---------- Futures ----------
 
 def usd(x: float) -> str:
@@ -269,17 +294,3 @@ with futures_tab:
                 } for t in trades]), hide_index=True, width="stretch")
         st.caption("Yahoo stitches contracts together, so prices can jump on roll dates. "
                    "Past results don't predict future results. Not financial advice.")
-
-
-# ---------- News ----------
-
-with news_tab:
-    t = st.selectbox("Ticker", available, key="news_ticker")
-    news = get_news(t, demo)
-    if not news:
-        st.info("No recent news found.")
-    for n in news:
-        when = n["time"].strftime("%b %d, %H:%M UTC") if n["time"] is not None and not pd.isna(n["time"]) else ""
-        meta = " · ".join(x for x in [n["publisher"], when] if x)
-        st.markdown(f"**[{n['title']}]({n['link']})**  \n{meta}" if n["link"] else f"**{n['title']}**  \n{meta}")
-        st.divider()
