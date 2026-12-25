@@ -129,7 +129,42 @@ def market_status(keys, demo: bool) -> None:
         st.caption(f"Couldn't read market hours ({e})")
 
 
-def chart_and_signal(symbol, tf_label, fast, slow, kind, keys, demo) -> None:
+# ---------- Futures mode ----------
+# Real futures need a futures broker. Futures mode practices with an ETF that
+# tracks the same index, sized so its dollar moves match one contract.
+# contract: (ETF, dollars per index point, index symbol, fallback index/ETF ratio, name)
+FUTURES = {
+    "MES": ("SPY", 5, "^GSPC", 10.0, "Micro E-mini S&P 500"),
+    "ES": ("SPY", 50, "^GSPC", 10.0, "E-mini S&P 500"),
+    "MNQ": ("QQQ", 2, "^NDX", 41.0, "Micro E-mini Nasdaq-100"),
+    "NQ": ("QQQ", 20, "^NDX", 41.0, "E-mini Nasdaq-100"),
+}
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def index_ratio(index_sym: str, etf: str, fallback: float, demo: bool) -> float:
+    """How many index points one dollar of the ETF is worth (e.g. S&P 500 / SPY)."""
+    if demo:
+        return fallback
+    try:
+        import yfinance as yf
+        data = yf.download([index_sym, etf], period="5d", auto_adjust=False, progress=False)["Close"].dropna()
+        ratio = float(data[index_sym].iloc[-1] / data[etf].iloc[-1])
+        return ratio if 0.8 * fallback < ratio < 1.2 * fallback else fallback
+    except Exception:
+        return fallback
+
+
+def futures_spec(contract: str, demo: bool) -> dict:
+    etf, point_value, index_sym, fallback, name = FUTURES[contract]
+    ratio = index_ratio(index_sym, etf, fallback, demo)
+    return {"contract": contract, "etf": etf, "point_value": point_value, "ratio": ratio,
+            "name": name, "shares": max(1, round(point_value * ratio))}
+
+
+# ---------- Chart and signal ----------
+
+def chart_and_signal(symbol, tf_label, fast, slow, kind, keys, demo, fut=None) -> None:
     try:
         bars = fetch_bars(symbol, tf_label, keys, demo)
     except Exception as e:
@@ -140,18 +175,32 @@ def chart_and_signal(symbol, tf_label, fast, slow, kind, keys, demo) -> None:
         return
 
     df = add_signals(bars, fast, slow, kind)
+    if fut:  # show everything in index points, like a futures chart
+        for col in ("open", "high", "low", "close", "fast", "slow"):
+            df[col] = df[col] * fut["ratio"]
+        fmt = lambda x: f"{x:,.2f}"
+        label = f"{fut['contract']} (≈, via {symbol})"
+    else:
+        fmt = lambda x: f"${x:,.2f}"
+        label = symbol
+
     last = df.iloc[-1]
     trend_up = last["fast"] > last["slow"]
     crosses = df[df["cross"] != 0]
 
     c1, c2, c3 = st.columns(3)
     prev_close = df["close"].iloc[-2]
-    c1.metric(symbol, f"${last['close']:,.2f}", f"{(last['close'] / prev_close - 1):+.2%} last bar")
+    c1.metric(label, fmt(last["close"]), f"{(last['close'] / prev_close - 1):+.2%} last bar")
     c2.metric("Signal", "📈 In uptrend" if trend_up else "📉 Out / downtrend",
               f"fast {last['fast']:,.2f} vs slow {last['slow']:,.2f}", delta_color="off")
     swing_low = df["low"].iloc[-10:].min()
-    c3.metric("Possible stop (10-bar low)", f"${swing_low:,.2f}",
-              f"{(swing_low / last['close'] - 1):.2%} away", delta_color="off")
+    if fut:
+        pts = last["close"] - swing_low
+        c3.metric("Possible stop (10-bar low)", fmt(swing_low),
+                  f"{pts:,.2f} pts = ${pts * fut['point_value']:,.0f} risk per contract", delta_color="off")
+    else:
+        c3.metric("Possible stop (10-bar low)", fmt(swing_low),
+                  f"{(swing_low / last['close'] - 1):.2%} away", delta_color="off")
 
     st.line_chart(df[["close", "fast", "slow"]].rename(columns={
         "close": "Price", "fast": f"{kind} {fast}", "slow": f"{kind} {slow}"}))
@@ -159,7 +208,7 @@ def chart_and_signal(symbol, tf_label, fast, slow, kind, keys, demo) -> None:
     if not crosses.empty:
         c = crosses.iloc[-1]
         kind_txt = "BUY signal (fast crossed above slow)" if c["cross"] > 0 else "EXIT signal (fast crossed below slow)"
-        st.write(f"**Last signal:** {kind_txt} at ${c['close']:,.2f} on {crosses.index[-1]:%b %d, %I:%M %p} ET")
+        st.write(f"**Last signal:** {kind_txt} at {fmt(c['close'])} on {crosses.index[-1]:%b %d, %I:%M %p} ET")
         with st.expander("Recent signals"):
             recent = crosses.tail(10).iloc[::-1]
             st.dataframe(pd.DataFrame({
@@ -170,7 +219,9 @@ def chart_and_signal(symbol, tf_label, fast, slow, kind, keys, demo) -> None:
     st.caption("Signals use completed bars. Wait for the bar to close before acting on a cross.")
 
 
-def paper_account(keys, demo: bool, symbol: str) -> None:
+# ---------- Paper account ----------
+
+def paper_account(keys, demo: bool, symbol: str, fut=None) -> None:
     st.subheader("Paper account (fake money)")
     if demo:
         st.caption("Connect Alpaca keys to use a real paper account. Demo mode can't place orders.")
@@ -190,35 +241,52 @@ def paper_account(keys, demo: bool, symbol: str) -> None:
     a3.metric("Cash", f"${float(acct.cash):,.2f}")
 
     if positions:
-        st.dataframe(pd.DataFrame([{
-            "Symbol": p.symbol, "Qty": float(p.qty), "Entry": round(float(p.avg_entry_price), 2),
-            "Now": round(float(p.current_price), 2), "P&L $": round(float(p.unrealized_pl), 2),
-            "P&L %": f"{float(p.unrealized_plpc):+.2%}",
-        } for p in positions]), hide_index=True, width="stretch")
+        rows = []
+        for p in positions:
+            qty, pl = float(p.qty), float(p.unrealized_pl)
+            row = {"Symbol": p.symbol, "Shares": qty, "Entry": round(float(p.avg_entry_price), 2),
+                   "Now": round(float(p.current_price), 2), "P&L $": round(pl, 2),
+                   "P&L %": f"{float(p.unrealized_plpc):+.2%}"}
+            if fut and p.symbol == fut["etf"]:
+                contracts = qty / fut["shares"]
+                row["As futures"] = (f"{contracts:+.2f} {fut['contract']} · "
+                                     f"{pl / (fut['point_value'] * abs(contracts)):+,.2f} pts"
+                                     if contracts else "")
+            rows.append(row)
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
     else:
         st.caption("No open positions.")
 
     with st.form("paper_order"):
         o1, o2, o3 = st.columns(3)
-        side = o1.radio("Side", ["Buy", "Sell"], horizontal=True)
-        qty = o2.number_input("Shares", 1, 10_000, 1)
+        if fut:
+            side = o1.radio("Side", ["Buy (long)", "Sell (short)"], horizontal=True)
+            n = o2.number_input(f"{fut['contract']} contracts", 1, 50, 1)
+            qty = int(n) * fut["shares"]
+            o2.caption(f"= {qty} shares of {fut['etf']}")
+            button = f"Place paper {fut['contract']} order"
+        else:
+            side = o1.radio("Side", ["Buy", "Sell"], horizontal=True)
+            qty = int(o2.number_input("Shares", 1, 10_000, 1))
+            button = f"Place paper order for {symbol}"
         o3.write("")
-        submitted = o3.form_submit_button(f"Place paper order for {symbol}")
+        submitted = o3.form_submit_button(button)
     if submitted:
         from alpaca.trading.enums import OrderSide, TimeInForce
         from alpaca.trading.requests import MarketOrderRequest
         try:
             order = client.submit_order(MarketOrderRequest(
-                symbol=symbol, qty=int(qty),
-                side=OrderSide.BUY if side == "Buy" else OrderSide.SELL,
+                symbol=symbol, qty=qty,
+                side=OrderSide.BUY if side.startswith("Buy") else OrderSide.SELL,
                 time_in_force=TimeInForce.DAY))
-            st.success(f"Paper order sent: {side} {int(qty)} {symbol} (status: {order.status}). "
+            what = f"{int(n)} {fut['contract']} ({qty} {symbol} shares)" if fut else f"{qty} {symbol}"
+            st.success(f"Paper order sent: {side} {what} (status: {order.status}). "
                        "If the market is closed, it fills at the next open.")
         except Exception as e:
             st.error(f"Order refused: {e}")
 
     if any(p.symbol == symbol for p in positions):
-        if st.button(f"Close my whole {symbol} position"):
+        if st.button(f"Close my whole {fut['contract'] if fut else symbol} position"):
             try:
                 client.close_position(symbol)
                 st.success(f"Closing order sent for {symbol}.")
@@ -234,12 +302,27 @@ def render(demo: bool) -> None:
         setup_help()
         return
 
+    futures_mode = st.toggle("Futures mode", key="live_futures",
+                             help="Practice futures using an ETF sized like one contract.")
     c1, c2, c3, c4, c5 = st.columns([1.2, 1.2, 1, 1, 1])
-    symbol = c1.text_input("Symbol", "SPY", key="live_symbol").strip().upper() or "SPY"
+    fut = None
+    if futures_mode:
+        contract = c1.selectbox("Contract", list(FUTURES), key="live_contract",
+                                format_func=lambda k: f"{k} · {FUTURES[k][4]}")
+        fut = futures_spec(contract, demo)
+        symbol = fut["etf"]
+    else:
+        symbol = c1.text_input("Symbol", "SPY", key="live_symbol").strip().upper() or "SPY"
     tf_label = c2.selectbox("Bar size", list(TIMEFRAMES), index=1, key="live_tf")
     kind = c3.selectbox("Average", ["EMA", "SMA"], key="live_kind")
     fast = c4.number_input("Fast", 2, 100, 9, key="live_fast")
     slow = c5.number_input("Slow", 3, 300, 21, key="live_slow")
+
+    if fut:
+        st.info(f"**{fut['contract']} practice:** 1 contract = {fut['shares']} shares of {fut['etf']}, "
+                f"so each 1-point move in the index ≈ ${fut['point_value']} per contract. "
+                f"Prices are shown in index points (≈ {fut['etf']} × {fut['ratio']:.2f}). "
+                "Regular market hours only, and real futures leverage and margin aren't copied.")
 
     market_status(keys, demo)
     if fast >= slow:
@@ -248,10 +331,10 @@ def render(demo: bool) -> None:
 
     @st.fragment(run_every=60)
     def live_section():
-        chart_and_signal(symbol, tf_label, int(fast), int(slow), kind, keys, demo)
+        chart_and_signal(symbol, tf_label, int(fast), int(slow), kind, keys, demo, fut)
 
     live_section()
     st.divider()
-    paper_account(keys, demo, symbol)
+    paper_account(keys, demo, symbol, fut)
     st.caption("Paper trading only: no real money. Free data covers the IEX exchange, so volume "
                "looks small, but prices track the full market closely. Not financial advice.")
